@@ -7,15 +7,17 @@
 //    2. If yes: skip creating file record and return
 //    3. If no: create file record in DB files table and send to SQS2 for image processing
 // If video:
-//    2. If yes:
-//       i> check if segment records already exist in DB segments table by fileId
-//       ii> If yes: skip creating file and segment records and return
-//       iii> If no: run ffprobe, segment video, send each segment+resolution to SQS2 for video processing and create segment records in DB segments table in batch so that all pass or none
-//    3. If no:
-//       i> create file record in DB files table
-//       ii> run ffprobe, segment video, send each segment+resolution to SQS2 for video processing
-//       iii> create segment records in DB segments table in batch so that all pass or none
-// NOTE: If Lambda trigger returns without error, the SQS message is deleted automatically
+//    2. If yes: Get all segments in DB segments table by fileId if any and store it in an array.
+//    3. If no: Create a file and make the array empty.
+//    4. Run ffprobe to get video metadata
+//    5. Segment video into segments
+//    6. Run loop to process each segment
+//    7. Check if the segment exist in previously created array
+//    8. If yes: skip processing
+//    9. If no: 
+//        i> Send each segment to SQS2 for video processing
+//        ii> Update DB segments table with each new segment that was not in the DB segments table
+
 import { execFileSync } from "child_process";
 import type { SQSEvent, S3Event } from "aws-lambda";
 import {
@@ -32,6 +34,8 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
+  type QueryCommandOutput,
 } from "@aws-sdk/lib-dynamodb";
 
 const S3_RAW_BUCKET_NAME = process.env.S3_RAW_BUCKET_NAME!;
@@ -89,7 +93,7 @@ interface FileTableItemCommon {
 }
 
 interface FileTableItemVideo extends FileTableItemCommon {
-  duration: number;
+  segmentDuration: number;
   totalSegments: number;
   totalSegmentsProcessed: number;
   totalResolutions: number;
@@ -108,6 +112,17 @@ interface FileTableItemImage extends FileTableItemCommon {
   imgJpegSize?: number;
   imgWebpKey?: string;
   imgWebpSize?: number;
+}
+
+type segmentStatus = "generated" | "stitching" | "stitched" | "processed";
+
+interface SegmentTableItem {
+  fileId: string;
+  requestedHeight: number;
+  segmentId: string;
+  segmentIndex: number;
+  totalSegments: number;
+  status: segmentStatus;
 }
 
 export const main = async (event: SQSEvent): Promise<void> => {
@@ -272,13 +287,64 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
       // UPDATE DB
 
+      const segments: SegmentTableItem[] = [];
+      if(fileExist) {
+        let lastKey: QueryCommandOutput['LastEvaluatedKey'];
+
+        do {
+          const res: QueryCommandOutput = await docClient.send(
+            new QueryCommand({
+              TableName: DB_SEGMENTS_TABLE_NAME,
+              KeyConditionExpression: "fileId = :fileId",
+              ExpressionAttributeValues: {
+                ":fileId": fileId
+              },
+              ExclusiveStartKey: lastKey
+            })
+          );
+
+          if(res.Items) {
+            segments.push(...res.Items as SegmentTableItem[]);
+          }
+          lastKey = res.LastEvaluatedKey;
+
+        } while (lastKey);
+
+      } else {
+        const videoItem: FileTableItemVideo = {
+          fileId,
+          fileName,
+          albumId,
+          contentType: ContentType,
+          ownerUserId,
+          rawFileKey: objectKey,
+          rawFileSize: Number(metadata.format.size),
+          rawFileHeight: Number(primaryVideoStream.height),
+          rawFileWidth: Number(primaryVideoStream.width),
+          processingStatus: "generated",
+          segmentDuration,
+          totalSegments,
+          totalSegmentsProcessed: 0,
+          totalResolutions: targetResolutions.length,
+        };
+        const putCommand = new PutCommand({
+          TableName: DB_FILES_TABLE_NAME,
+          Item: videoItem,
+        });
+        await docClient.send(putCommand);
+        console.log("Video item added to DB");
+      }
+
       for (let i = 0; i < totalSegments; i++) {
         const start = i * segmentDuration;
         const remaining = duration - start;
 
         for (const resolution of targetResolutions) {
+          if(segments.find(s => s.segmentIndex === i && s.requestedHeight === resolution.height)) {
+            console.log(`Segment ${i} with height ${resolution.height} already exists. Skipping.`);
+            continue;
+          }
           const segmentId = randomUUID();
-          //Also put in DB
           const videoMessageBody: SQSMessageBody = {
             type: "video",
             albumId,
@@ -300,6 +366,24 @@ export const main = async (event: SQSEvent): Promise<void> => {
               MessageBody: JSON.stringify(videoMessageBody),
             })
           );
+
+          console.log(`Segment ${i} with height ${resolution.height} added to SQS`);
+          
+          //Also put in DB
+          const segmentItem: SegmentTableItem = {
+            fileId,
+            segmentId,
+            segmentIndex: i,
+            totalSegments: totalSegments,
+            requestedHeight: resolution.height,
+            status: "generated",
+          };
+          const putCommand = new PutCommand({
+            TableName: DB_SEGMENTS_TABLE_NAME,
+            Item: segmentItem,
+          });
+          await docClient.send(putCommand);
+          console.log("Segment item added to DB");
         }
       }
       return;
