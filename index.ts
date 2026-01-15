@@ -14,7 +14,7 @@
 //    6. Run loop to process each segment
 //    7. Check if the segment exist in previously created array
 //    8. If yes: skip processing
-//    9. If no: 
+//    9. If no:
 //        i> Send each segment to SQS2 for video processing
 //        ii> Update DB segments table with each new segment that was not in the DB segments table
 
@@ -119,6 +119,7 @@ type segmentStatus = "generated" | "stitching" | "stitched" | "processed";
 interface SegmentTableItem {
   fileId: string;
   requestedHeight: number;
+  requestedHeightSegmentIndex: string;
   segmentId: string;
   segmentIndex: number;
   totalSegments: number;
@@ -288,8 +289,8 @@ export const main = async (event: SQSEvent): Promise<void> => {
       // UPDATE DB
 
       const segments: SegmentTableItem[] = [];
-      if(fileExist) {
-        let lastKey: QueryCommandOutput['LastEvaluatedKey'];
+      if (fileExist) {
+        let lastKey: QueryCommandOutput["LastEvaluatedKey"];
 
         do {
           const res: QueryCommandOutput = await docClient.send(
@@ -297,19 +298,17 @@ export const main = async (event: SQSEvent): Promise<void> => {
               TableName: DB_SEGMENTS_TABLE_NAME,
               KeyConditionExpression: "fileId = :fileId",
               ExpressionAttributeValues: {
-                ":fileId": fileId
+                ":fileId": fileId,
               },
-              ExclusiveStartKey: lastKey
+              ExclusiveStartKey: lastKey,
             })
           );
 
-          if(res.Items) {
-            segments.push(...res.Items as SegmentTableItem[]);
+          if (res.Items) {
+            segments.push(...(res.Items as SegmentTableItem[]));
           }
           lastKey = res.LastEvaluatedKey;
-
         } while (lastKey);
-
       } else {
         const videoItem: FileTableItemVideo = {
           fileId,
@@ -340,8 +339,15 @@ export const main = async (event: SQSEvent): Promise<void> => {
         const remaining = duration - start;
 
         for (const resolution of targetResolutions) {
-          if(segments.find(s => s.segmentIndex === i && s.requestedHeight === resolution.height)) {
-            console.log(`Segment ${i} with height ${resolution.height} already exists. Skipping.`);
+          if (
+            segments.find(
+              (s) =>
+                s.segmentIndex === i && s.requestedHeight === resolution.height
+            )
+          ) {
+            console.log(
+              `Segment ${i} with height ${resolution.height} already exists. Skipping.`
+            );
             continue;
           }
           const segmentId = randomUUID();
@@ -367,12 +373,15 @@ export const main = async (event: SQSEvent): Promise<void> => {
             })
           );
 
-          console.log(`Segment ${i} with height ${resolution.height} added to SQS`);
-          
+          console.log(
+            `Segment ${i} with height ${resolution.height} added to SQS`
+          );
+
           //Also put in DB
           const segmentItem: SegmentTableItem = {
             fileId,
             segmentId,
+            requestedHeightSegmentIndex: `${resolution.height}#${i}`,
             segmentIndex: i,
             totalSegments: totalSegments,
             requestedHeight: resolution.height,
