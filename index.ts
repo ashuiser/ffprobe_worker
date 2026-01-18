@@ -1,22 +1,21 @@
 // Get the event from raw_S3
-// The object key is in the format: albumId/fileId/filename
-// fileId will be generated when uploading so no need to create here
-// Get head object from raw S3 to determine if image or video
-// 1. Check if fileId already exists in DB files table
-// If image:
-//    2. If yes: skip creating file record and return
-//    3. If no: create file record in DB files table and send to SQS2 for image processing
-// If video:
-//    2. If yes: Get all segments in DB segments table by fileId if any and store it in an array.
-//    3. If no: Create a file and make the array empty.
-//    4. Run ffprobe to get video metadata
-//    5. Segment video into segments
-//    6. Run loop to process each segment
-//    7. Check if the segment exist in previously created array
-//    8. If yes: skip processing
-//    9. If no:
-//        i> Send each segment to SQS2 for video processing
-//        ii> Update DB segments table with each new segment that was not in the DB segments table
+// Do validations and get the object key, fileId, albumId, fileName
+// Get the file data from dynamoDB
+// If file data is found then file is not new it was processed before
+// Use headObject to check content type
+// If starts with image:
+//    i> If file exist in DB return. This will delete the message from the queue
+//    ii> Else: Run ffprobe to get the metadata
+//    iii> Send message to SQS2
+//    iv> Update DB
+//    v> Delete message from SQS
+// If starts with video:
+//    i> Run ffprobe to get the metadata and get (calculate) data from metadata like primary video stream, total duration, segment duration, height, width, target resolutions
+//    ii> If file exist get segments status array from the file data earlier got from DB
+//    iii> Else: Initialise segments status array for target resolutions with all value 0
+//    iv> For each segment and each target resolution (which are not already pushed to SQS2) push message to SQS2
+//    v> Delete message from SQS1
+//    vi> Update DB (mark it so that if processing fails then we can resume and send segments which are not already pushed)
 
 import { execFileSync } from "child_process";
 import type { SQSEvent, S3Event } from "aws-lambda";
@@ -28,39 +27,35 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import type { FFProbeStream } from "ffprobe";
-import { randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
-  QueryCommand,
-  type QueryCommandOutput,
+  UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 
 const S3_RAW_BUCKET_NAME = process.env.S3_RAW_BUCKET_NAME!;
 const SQS2_PROCESSING_QUEUE_URL = process.env.SQS2_PROCESSING_QUEUE_URL!;
 const DB_FILES_TABLE_NAME = process.env.DB_FILES_TABLE_NAME!;
-const DB_SEGMENTS_TABLE_NAME = process.env.DB_SEGMENTS_TABLE_NAME!;
 
 const s3 = new S3Client({});
 const sqs = new SQSClient({});
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
 
-interface SQSImageMessageBody {
+interface ISQSImageMessageBody {
   type: "image";
   albumId: string;
   fileId: string;
   objectKey: string;
 }
 
-interface SQSVideoMessageBody {
+interface ISQSVideoMessageBody {
   type: "video";
   albumId: string;
   fileId: string;
   objectKey: string;
-  segmentId: string;
   segmentIndex: number;
   segmentStart: number;
   segmentDuration: number;
@@ -70,14 +65,14 @@ interface SQSVideoMessageBody {
   requestedHeight: number;
 }
 
-type SQSMessageBody = SQSImageMessageBody | SQSVideoMessageBody;
-
-type Resolution = {
+type TResolution = {
   label: string;
   height: number;
 };
 
-interface FileTableItemCommon {
+// 1 - message_generated
+// 2 - completely_processed
+interface IFileTableItemCommon {
   fileId: string;
   fileName: string;
   albumId: string;
@@ -89,52 +84,53 @@ interface FileTableItemCommon {
   rawFileSize: number;
   rawFileHeight: number;
   rawFileWidth: number;
-  processingStatus: "generated" | "assigned" | "processed";
+  processingStatus: 1 | 2;
 }
 
-interface FileTableItemVideo extends FileTableItemCommon {
+// 0 - initialized
+// 1 - message_generated
+// 2 - ffmpeg_processed
+// 3 - __
+
+interface IFileTableItemVideo extends IFileTableItemCommon {
   segmentDuration: number;
   totalSegments: number;
-  totalSegmentsProcessed: number;
   totalResolutions: number;
-  vid4kKey?: string;
-  vid4kSize?: number;
   vid1080pKey?: string;
   vid1080pSize?: number;
+  total1080pSegmentsStatus?: (0 | 1 | 2)[];
   vid720pKey?: string;
   vid720pSize?: number;
+  total720pSegmentsStatus?: (0 | 1 | 2)[];
   vid480pKey?: string;
   vid480pSize?: number;
+  total480pSegmentsStatus?: (0 | 1 | 2)[];
 }
 
-interface FileTableItemImage extends FileTableItemCommon {
+interface IFileTableItemImage extends IFileTableItemCommon {
   imgJpegKey?: string;
   imgJpegSize?: number;
   imgWebpKey?: string;
   imgWebpSize?: number;
 }
 
-type segmentStatus = "generated" | "stitching" | "stitched" | "processed";
-
-interface SegmentTableItem {
-  fileId: string;
-  requestedHeight: number;
-  requestedHeightSegmentIndex: string;
-  segmentId: string;
-  segmentIndex: number;
-  totalSegments: number;
-  status: segmentStatus;
-}
-
 export const main = async (event: SQSEvent): Promise<void> => {
   try {
+    if (
+      !S3_RAW_BUCKET_NAME ||
+      !SQS2_PROCESSING_QUEUE_URL ||
+      !DB_FILES_TABLE_NAME
+    ) {
+      throw new Error("Missing environment variables");
+    }
+
     //TODO: Set max batch size to 1 for SQS trigger to ensure only one message is processed at a time
     console.log("Processing event:", event);
     const record = event.Records[0];
 
     if (!record) {
       throw new Error(
-        JSON.stringify({ message: "No records found in event", event })
+        JSON.stringify({ message: "No records found in event", event }),
       );
     }
     const parsedBody: S3Event = JSON.parse(record.body);
@@ -142,7 +138,10 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
     if (!parsedBody || !s3Records) {
       throw new Error(
-        JSON.stringify({ message: "No S3 records found in SQS message", event })
+        JSON.stringify({
+          message: "No S3 records found in SQS message",
+          event,
+        }),
       );
     }
 
@@ -176,8 +175,6 @@ export const main = async (event: SQSEvent): Promise<void> => {
       throw new Error("Invalid S3 object key format.");
     }
 
-    let fileExist = false;
-
     const getCommand = new GetCommand({
       TableName: DB_FILES_TABLE_NAME,
       Key: {
@@ -187,26 +184,24 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
     const { Item } = await docClient.send(getCommand);
 
-    if (Item) fileExist = true;
-
     const { ContentType } = await s3.send(
       new HeadObjectCommand({
         Bucket: S3_RAW_BUCKET_NAME,
         Key: objectKey,
-      })
+      }),
     );
 
     if (!ContentType) {
       throw new Error(
-        JSON.stringify({ message: "ContentType not found", event })
+        JSON.stringify({ message: "ContentType not found", event }),
       );
     }
 
     if (ContentType.startsWith("image/")) {
       // IMAGE PROCESSING
-      if (fileExist) {
+      if (Item) {
         console.log(
-          `File with fileId ${fileId} already exists. Skipping image processing.`
+          `File with fileId ${fileId} already exists. Skipping image processing.`,
         );
         return;
       }
@@ -214,7 +209,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
       const signedUrl = await getSignedUrlHandler(objectKey);
       const metadata = runFFprobe(signedUrl);
 
-      const imageMessageBody: SQSMessageBody = {
+      const imageMessageBody: ISQSImageMessageBody = {
         type: "image",
         albumId,
         fileId,
@@ -226,7 +221,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
       });
       const response = await sqs.send(sendMessageCommand);
       //UPDATE DB
-      const imageItem: FileTableItemImage = {
+      const imageItem: IFileTableItemImage = {
         fileId,
         fileName,
         albumId,
@@ -236,7 +231,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
         rawFileSize: Number(metadata.format.size),
         rawFileHeight: Number(metadata.streams[0].height),
         rawFileWidth: Number(metadata.streams[0].width),
-        processingStatus: "generated",
+        processingStatus: 1,
       };
       const putCommand = new PutCommand({
         TableName: DB_FILES_TABLE_NAME,
@@ -255,7 +250,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
       if (!duration || duration <= 0) {
         throw new Error(
-          JSON.stringify({ message: "Invalid video duration", event })
+          JSON.stringify({ message: "Invalid video duration", event }),
         );
       }
 
@@ -265,7 +260,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
             s.codec_type === "video" &&
             s.width &&
             s.height &&
-            s.avg_frame_rate !== "0/0"
+            s.avg_frame_rate !== "0/0",
         );
 
       if (
@@ -274,7 +269,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
         !primaryVideoStream.height
       ) {
         throw new Error(
-          JSON.stringify({ message: "No valid video stream found", event })
+          JSON.stringify({ message: "No valid video stream found", event }),
         );
       }
 
@@ -283,34 +278,24 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
       const targetResolutions = getTargetResolutions(
         primaryVideoStream.width,
-        primaryVideoStream.height
+        primaryVideoStream.height,
       );
 
       // UPDATE DB
+      let videoItem: IFileTableItemVideo;
 
-      const segments: SegmentTableItem[] = [];
-      if (fileExist) {
-        let lastKey: QueryCommandOutput["LastEvaluatedKey"];
-
-        do {
-          const res: QueryCommandOutput = await docClient.send(
-            new QueryCommand({
-              TableName: DB_SEGMENTS_TABLE_NAME,
-              KeyConditionExpression: "fileId = :fileId",
-              ExpressionAttributeValues: {
-                ":fileId": fileId,
-              },
-              ExclusiveStartKey: lastKey,
-            })
+      if (Item) {
+        videoItem = Item as IFileTableItemVideo;
+        if (!videoItem) {
+          throw new Error(
+            JSON.stringify({ message: "Invalid video item", event }),
           );
-
-          if (res.Items) {
-            segments.push(...(res.Items as SegmentTableItem[]));
-          }
-          lastKey = res.LastEvaluatedKey;
-        } while (lastKey);
+        }
       } else {
-        const videoItem: FileTableItemVideo = {
+        const segmentStatusInitialArray: (0 | 1 | 2)[] = new Array(
+          totalSegments,
+        ).fill(0);
+        videoItem = {
           fileId,
           fileName,
           albumId,
@@ -320,12 +305,21 @@ export const main = async (event: SQSEvent): Promise<void> => {
           rawFileSize: Number(metadata.format.size),
           rawFileHeight: Number(primaryVideoStream.height),
           rawFileWidth: Number(primaryVideoStream.width),
-          processingStatus: "generated",
+          processingStatus: 1,
           segmentDuration,
           totalSegments,
-          totalSegmentsProcessed: 0,
           totalResolutions: targetResolutions.length,
         };
+        if (targetResolutions.length === 3) {
+          videoItem.total1080pSegmentsStatus = segmentStatusInitialArray;
+          videoItem.total720pSegmentsStatus = segmentStatusInitialArray;
+          videoItem.total480pSegmentsStatus = segmentStatusInitialArray;
+        } else if (targetResolutions.length === 2) {
+          videoItem.total720pSegmentsStatus = segmentStatusInitialArray;
+          videoItem.total480pSegmentsStatus = segmentStatusInitialArray;
+        } else if (targetResolutions.length === 1) {
+          videoItem.total480pSegmentsStatus = segmentStatusInitialArray;
+        }
         const putCommand = new PutCommand({
           TableName: DB_FILES_TABLE_NAME,
           Item: videoItem,
@@ -339,23 +333,28 @@ export const main = async (event: SQSEvent): Promise<void> => {
         const remaining = duration - start;
 
         for (const resolution of targetResolutions) {
-          if (
-            segments.find(
-              (s) =>
-                s.segmentIndex === i && s.requestedHeight === resolution.height
-            )
-          ) {
+          const segmentStatus =
+            resolution.height === 1080
+              ? videoItem.total1080pSegmentsStatus?.[i]
+              : resolution.height === 720
+                ? videoItem.total720pSegmentsStatus?.[i]
+                : videoItem.total480pSegmentsStatus?.[i];
+          if (segmentStatus === undefined) {
             console.log(
-              `Segment ${i} with height ${resolution.height} already exists. Skipping.`
+              `Segment array missing for height ${resolution.height}, skipping`,
             );
             continue;
           }
-          const segmentId = randomUUID();
-          const videoMessageBody: SQSMessageBody = {
+          if (segmentStatus > 0) {
+            console.log(
+              `Segment ${i} with height ${resolution.height} already generated and put in SQS. Skipping.`,
+            );
+            continue;
+          }
+          const videoMessageBody: ISQSVideoMessageBody = {
             type: "video",
             albumId,
             fileId,
-            segmentId,
             objectKey,
             segmentIndex: i,
             segmentStart: start,
@@ -370,35 +369,38 @@ export const main = async (event: SQSEvent): Promise<void> => {
             new SendMessageCommand({
               QueueUrl: SQS2_PROCESSING_QUEUE_URL,
               MessageBody: JSON.stringify(videoMessageBody),
-            })
+            }),
           );
 
           console.log(
-            `Segment ${i} with height ${resolution.height} added to SQS`
+            `Segment ${i} with height ${resolution.height} added to SQS`,
           );
 
           //Also put in DB
-          const segmentItem: SegmentTableItem = {
-            fileId,
-            segmentId,
-            requestedHeightSegmentIndex: `${resolution.height}#${i}`,
-            segmentIndex: i,
-            totalSegments: totalSegments,
-            requestedHeight: resolution.height,
-            status: "generated",
-          };
-          const putCommand = new PutCommand({
-            TableName: DB_SEGMENTS_TABLE_NAME,
-            Item: segmentItem,
+          const updateCommand = new UpdateCommand({
+            TableName: DB_FILES_TABLE_NAME,
+            Key: { fileId },
+            UpdateExpression: `SET #statusArray[${i}] = :value`,
+            ExpressionAttributeValues: {
+              ":value": 1,
+            },
+            ExpressionAttributeNames: {
+              "#statusArray":
+                resolution.height === 1080
+                  ? "total1080pSegmentsStatus"
+                  : resolution.height === 720
+                    ? "total720pSegmentsStatus"
+                    : "total480pSegmentsStatus",
+            },
           });
-          await docClient.send(putCommand);
+          await docClient.send(updateCommand);
           console.log("Segment item added to DB");
         }
       }
       return;
     } else {
       throw new Error(
-        JSON.stringify({ message: "Unsupported ContentType", event })
+        JSON.stringify({ message: "Unsupported ContentType", event }),
       );
     }
   } catch (error) {
@@ -421,7 +423,7 @@ const runFFprobe = (signedUrl: string) => {
       "json",
       signedUrl,
     ],
-    { encoding: "utf-8" }
+    { encoding: "utf-8" },
   );
 
   return JSON.parse(output);
@@ -448,21 +450,21 @@ const calculateSegmentDuration = (videoStream: any): number => {
   return Math.max(minSegment, 60);
 };
 
-const getTargetResolutions = (width: number, height: number): Resolution[] => {
+const getTargetResolutions = (width: number, height: number): TResolution[] => {
   const sourceHeight = Math.min(width, height);
 
-  const targets: Resolution[] = [];
+  const targets: TResolution[] = [];
 
   if (sourceHeight >= 2160) {
     targets.push(
       { label: "1080p", height: 1080 },
       { label: "720p", height: 720 },
-      { label: "480p", height: 480 }
+      { label: "480p", height: 480 },
     );
   } else if (sourceHeight >= 1080) {
     targets.push(
       { label: "720p", height: 720 },
-      { label: "480p", height: 480 }
+      { label: "480p", height: 480 },
     );
   } else if (sourceHeight >= 720) {
     targets.push({ label: "480p", height: 480 });
