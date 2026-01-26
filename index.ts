@@ -133,8 +133,23 @@ export const main = async (event: SQSEvent): Promise<void> => {
         JSON.stringify({ message: "No records found in event", event }),
       );
     }
-    const parsedBody: S3Event = JSON.parse(record.body);
-    const s3Records = parsedBody.Records[0];
+    const parsedBody = JSON.parse(record.body);
+
+    if (parsedBody?.Event === "s3:TestEvent") {
+      console.log("S3 TestEvent received. Skipping processing.");
+      return;
+    }
+
+    if (
+      !parsedBody?.Records ||
+      !Array.isArray(parsedBody.Records) ||
+      parsedBody.Records.length === 0
+    ) {
+      console.warn("Unknown or malformed SQS message, skipping:", parsedBody);
+      return;
+    }
+
+    const s3Records = (parsedBody as S3Event).Records[0];
 
     if (!parsedBody || !s3Records) {
       throw new Error(
@@ -172,7 +187,8 @@ export const main = async (event: SQSEvent): Promise<void> => {
       !fileId ||
       !fileName
     ) {
-      throw new Error("Invalid S3 object key format.");
+      console.warn("Invalid S3 object key format:", objectKey);
+      return;
     }
 
     const getCommand = new GetCommand({
@@ -411,7 +427,7 @@ export const main = async (event: SQSEvent): Promise<void> => {
 
 const runFFprobe = (signedUrl: string) => {
   const output = execFileSync(
-    "./ffprobe",
+    "/usr/local/bin/ffprobe",
     [
       "-v",
       "error",

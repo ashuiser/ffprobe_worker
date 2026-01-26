@@ -29,6 +29,6 @@ RUN npm install --omit=dev
 
 COPY --from=build /tmp/ffprobe /usr/local/bin/ffprobe
 
-COPY dist/index.js ./
+COPY --from=tsbuild ${LAMBDA_TASK_ROOT}/dist/index.js ./index.js
 
 CMD ["index.main"]
